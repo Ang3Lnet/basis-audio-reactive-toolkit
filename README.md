@@ -21,10 +21,12 @@ The audio manager analyzes the playing `AudioSource` directly, including streame
 
 - Unity `6000.4.4f1` for the project this snapshot came from
 - Basis VR framework with CILBox
-- A separately licensed copy of **Smitesoft Audio Visualize Anything**
+- **[Smitesoft Audio Visualize Anything](https://assetstore.unity.com/packages/tools/audio/audio-visualize-anything-190384)** — the free base asset from the Unity Asset Store
 - Poiyomi Toon when using the emission listeners
 
-This repository is a private development snapshot of project-specific additions and modifications. It is not a redistribution license for Basis, Smitesoft, Poiyomi, or any other third-party dependency.
+This toolkit is built on and extends Smitesoft's free **Audio Visualize Anything** asset. Download the original from its Unity Asset Store page before installing these additions. The original asset remains covered by the Standard Unity Asset Store EULA and its Extension Asset license.
+
+This repository is a private development snapshot of project-specific additions and modifications. It does not replace the original Asset Store download or grant a redistribution license for Basis, Smitesoft, Poiyomi, or any other third-party dependency.
 
 ## Install
 
@@ -57,6 +59,7 @@ This repository is a private development snapshot of project-specific additions 
 
 ## Documentation
 
+- [Smitesoft Audio Visualize Anything — free Unity Asset Store download](https://assetstore.unity.com/packages/tools/audio/audio-visualize-anything-190384)
 - [Basis scripting and CILBox](https://docs.basisvr.org/en/docs/scripting/scripting)
 - [Unity AudioSource.GetOutputData](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/AudioSource.GetOutputData.html)
 - [Unity AudioSource.GetSpectrumData](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/AudioSource.GetSpectrumData.html)
