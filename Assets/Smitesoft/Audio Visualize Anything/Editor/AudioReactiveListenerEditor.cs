@@ -207,4 +207,70 @@ public sealed class BeatScaleRangeListenerEditor : AudioReactiveListenerEditorBa
 [CanEditMultipleObjects]
 public sealed class BeatPoiyomiEmissionListenerEditor : AudioReactiveListenerEditorBase
 {
+    private void OnEnable()
+    {
+        PrepareTargetMaterials(false);
+    }
+
+    public override void OnInspectorGUI()
+    {
+        base.OnInspectorGUI();
+
+        // Also catches a Renderer or Material Slot reassignment made after the
+        // component was first added. Prepare is idempotent after both tags exist.
+        PrepareTargetMaterials(false);
+    }
+
+    private void PrepareTargetMaterials(bool logResult)
+    {
+        if (Application.isPlaying)
+        {
+            return;
+        }
+
+        foreach (UnityEngine.Object candidate in targets)
+        {
+            if (candidate is BeatPoiyomiEmissionListener listener)
+            {
+                PoiyomiEmissionListenerMaterialSetup.Prepare(listener, logResult);
+            }
+        }
+    }
+
+    protected override void DrawListenerProperties()
+    {
+        DrawPropertiesExcluding(
+            serializedObject,
+            "m_Script",
+            "audioAnalyzer",
+            "enableFlickering",
+            "flickerSoundSensitivity",
+            "flickerIntensity");
+
+        SerializedProperty enableFlickering = serializedObject.FindProperty("enableFlickering");
+        SerializedProperty flickerSoundSensitivity = serializedObject.FindProperty("flickerSoundSensitivity");
+        SerializedProperty flickerIntensity = serializedObject.FindProperty("flickerIntensity");
+
+        EditorGUILayout.Space(4f);
+        EditorGUILayout.LabelField("Flicker", EditorStyles.boldLabel);
+        if (enableFlickering != null)
+        {
+            EditorGUILayout.PropertyField(enableFlickering);
+        }
+
+        if (enableFlickering != null && enableFlickering.boolValue)
+        {
+            EditorGUI.indentLevel++;
+            if (flickerSoundSensitivity != null)
+            {
+                EditorGUILayout.PropertyField(flickerSoundSensitivity);
+            }
+
+            if (flickerIntensity != null)
+            {
+                EditorGUILayout.PropertyField(flickerIntensity);
+            }
+            EditorGUI.indentLevel--;
+        }
+    }
 }

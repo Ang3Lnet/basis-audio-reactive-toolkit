@@ -13,6 +13,8 @@ The audio manager analyzes the playing `AudioSource` directly, including streame
 - Optional independent flicker and timed strobe layers
 - Scale listeners with overall/range blending
 - Poiyomi emission listeners targeting one renderer, one material slot, and emission layer 0 or 1
+- Independent peak-driven flicker for Poiyomi emission listeners
+- Automatic Editor preparation of the selected Poiyomi material for animated Emission 0/1 strength
 - Basis CILBox-compatible runtime scripts
 - Friendly CILBox proxy Inspector with the original named sliders and dropdowns
 - **Save Settings & Exit Play Mode** to transfer tuned proxy values back to the authoring component and save the scene
@@ -46,6 +48,7 @@ This repository is a private development snapshot of project-specific additions 
    - `Beat Light Listener A-H` for Unity lights
    - `Beat Scale Listener` variants for transform scale
    - `Beat Poiyomi Emission Listener` variants for a specific material slot and emission layer
+   - Selecting a Poiyomi emission listener automatically unlocks its chosen material and marks both emission-strength properties **Animated (when locked)**
 6. Tune each listener independently. `Range Saturation` blends from overall volume at `0` to the selected low/mid/high range at `100`.
 7. Enter Play Mode and select the generated CILBox proxy to tune against live audio.
 8. Click **Save Settings & Exit Play Mode** at the bottom of the proxy Inspector. Unity exits Play Mode, applies the editable values to the matching original component, saves the scene, and reselects it.
@@ -56,6 +59,8 @@ This repository is a private development snapshot of project-specific additions 
 - The custom inspectors and Play Mode settings transfer are editor-only and are not world runtime code.
 - Flicker and strobe are independent layers. Flicker is irregular and peak-driven; strobe is a regular timed pulse and can use overall, low, mid, high, or no audio reference.
 - Poiyomi listeners use per-renderer material property blocks so one chosen material slot can react without modifying every object that shares the material asset.
+- Poiyomi emission flicker is independently enabled and uses its own peak sensitivity and intensity controls.
+- The Poiyomi preparation helper is editor-only. It does not enable emission sections or change emission maps, colors, or strength values.
 
 ## Documentation
 

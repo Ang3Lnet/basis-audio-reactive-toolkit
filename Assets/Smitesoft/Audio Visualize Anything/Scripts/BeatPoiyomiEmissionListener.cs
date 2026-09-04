@@ -46,6 +46,15 @@ public class BeatPoiyomiEmissionListener : MonoBehaviour
     [InspectorName("Range Saturation (%)")]
     [FormerlySerializedAs("bassSaturation")]
     [SerializeField, Range(0f, 100f)] protected float rangeSaturation;
+    [Header("Flicker")]
+    [Tooltip("Enables occasional irregular connection dropouts on this emission layer.")]
+    [SerializeField] protected bool enableFlickering;
+    [Tooltip("Sets the peak threshold that can trigger a flicker. 0 requires virtually maximum-level peaks; 100 retains the broad, highly responsive range. Uses the same Overall/Range Saturation mix above.")]
+    [InspectorName("Flicker Peak Sensitivity (%)")]
+    [SerializeField, Range(0f, 100f)] protected float flickerSoundSensitivity;
+    [Tooltip("Controls how deeply a triggered flicker drops the emission. 0 keeps full brightness; 100 allows complete connection dropouts.")]
+    [InspectorName("Flicker Intensity (%)")]
+    [SerializeField, Range(0f, 100f)] protected float flickerIntensity = 100f;
     [Tooltip("0 follows the audio immediately. 1 produces the slowest, smoothest response.")]
     [SerializeField, Range(0f, 1f)] protected float smoothness = 0.35f;
     [Tooltip("0 updates continuously. Higher values hold each sampled strength for this many seconds, producing a choppy or strobe-like response.")]
@@ -66,6 +75,11 @@ public class BeatPoiyomiEmissionListener : MonoBehaviour
     protected bool initialized;
     protected bool warningLogged;
     protected int lastProcessedRevision = -1;
+    protected float latestNormalizedFlickerResponse;
+    protected float flickerBurstEndTime;
+    protected float nextFlickerStepTime;
+    protected float flickerMultiplier = 1f;
+    protected float lastFlickerEvaluationTime;
     protected readonly Queue<float> delayedApplyTimes = new Queue<float>();
     protected readonly Queue<float> delayedStrengths = new Queue<float>();
 
@@ -112,7 +126,9 @@ public class BeatPoiyomiEmissionListener : MonoBehaviour
                 smoothTime);
         }
 
-        ApplyStrength(currentStrength);
+        // Flicker is a final, deliberately unsmoothed layer so short connection
+        // dropouts remain visible even when the normal response is smoothed.
+        ApplyStrength(GetFlickeredStrength(currentStrength));
     }
 
     public void ListenToVolumeChange()
@@ -121,6 +137,25 @@ public class BeatPoiyomiEmissionListener : MonoBehaviour
         {
             return;
         }
+
+        float lowerLimit = Mathf.Min(minimumStrength, maximumStrength);
+        float upperLimit = Mathf.Max(minimumStrength, maximumStrength);
+        if (audioAnalyzer == null)
+        {
+            return;
+        }
+
+        float fullRangeVolume = Mathf.Abs(audioAnalyzer.Output_Volume);
+        float selectedRangeVolume = Mathf.Max(0f, audioAnalyzer.GetFrequencyRangeOutput(frequencyRange));
+        float detectedVolume = Mathf.Lerp(
+            fullRangeVolume,
+            selectedRangeVolume,
+            rangeSaturation / 100f);
+
+        // Flicker listens to the raw selected audio blend. It intentionally does
+        // not inherit emission multiplier, smoothing, lag, offset, or inversion.
+        latestNormalizedFlickerResponse = Mathf.Clamp01(detectedVolume * 64f);
+        TryStartFlickerBurst(latestNormalizedFlickerResponse);
 
         if (lagIntervalSeconds > 0f)
         {
@@ -132,19 +167,6 @@ public class BeatPoiyomiEmissionListener : MonoBehaviour
             nextSampleTime = Time.time + lagIntervalSeconds;
         }
 
-        float lowerLimit = Mathf.Min(minimumStrength, maximumStrength);
-        float upperLimit = Mathf.Max(minimumStrength, maximumStrength);
-        if (audioAnalyzer == null)
-        {
-            return;
-        }
-
-        float fullRangeVolume = Mathf.Max(0f, audioAnalyzer.Output_Volume);
-        float selectedRangeVolume = Mathf.Max(0f, audioAnalyzer.GetFrequencyRangeOutput(frequencyRange));
-        float detectedVolume = Mathf.Lerp(
-            fullRangeVolume,
-            selectedRangeVolume,
-            rangeSaturation / 100f);
         float normalizedResponse = Mathf.Clamp01(detectedVolume * volumeMultiplier);
 
         float targetStrength = invertResponse
@@ -174,6 +196,11 @@ public class BeatPoiyomiEmissionListener : MonoBehaviour
         desiredStrength = restingStrength;
         smoothVelocity = 0f;
         nextSampleTime = 0f;
+        latestNormalizedFlickerResponse = 0f;
+        flickerBurstEndTime = 0f;
+        nextFlickerStepTime = 0f;
+        flickerMultiplier = 1f;
+        lastFlickerEvaluationTime = Time.time;
         delayedApplyTimes.Clear();
         delayedStrengths.Clear();
 
@@ -245,8 +272,86 @@ public class BeatPoiyomiEmissionListener : MonoBehaviour
         desiredStrength = restingStrength;
         warningLogged = false;
         initialized = true;
+        lastFlickerEvaluationTime = Time.time;
         ApplyStrength(currentStrength);
         return true;
+    }
+
+    protected void TryStartFlickerBurst(float normalizedResponse)
+    {
+        float now = Time.time;
+        float elapsed = Mathf.Clamp(now - lastFlickerEvaluationTime, 0f, 0.5f);
+        lastFlickerEvaluationTime = now;
+
+        if (!enableFlickering || now < flickerBurstEndTime)
+        {
+            return;
+        }
+
+        float sourceDrive = GetFlickerPeakDrive(normalizedResponse);
+        if (sourceDrive <= 0f)
+        {
+            return;
+        }
+
+        float eventsPerSecond = Mathf.Lerp(0.035f, 0.7f, sourceDrive);
+        float triggerChance = 1f - Mathf.Exp(-eventsPerSecond * Mathf.Max(elapsed, 0.001f));
+        if (Random.value > triggerChance)
+        {
+            return;
+        }
+
+        float sourceDrivenDuration = Mathf.Lerp(0.75f, 1.25f, sourceDrive);
+        float soundSensitivity = flickerSoundSensitivity / 100f;
+        float durationMultiplier = Mathf.Lerp(1f, sourceDrivenDuration, soundSensitivity);
+        flickerBurstEndTime = now + Random.Range(0.06f, 0.22f) * durationMultiplier;
+        nextFlickerStepTime = now;
+    }
+
+    protected float GetFlickeredStrength(float baseStrength)
+    {
+        float now = Time.time;
+        if (!enableFlickering || now >= flickerBurstEndTime)
+        {
+            flickerMultiplier = 1f;
+            return baseStrength;
+        }
+
+        if (now >= nextFlickerStepTime)
+        {
+            float sourceDrive = GetFlickerPeakDrive(latestNormalizedFlickerResponse);
+            float soundSensitivity = flickerSoundSensitivity / 100f;
+            float effectiveDrive = Mathf.Lerp(0.5f, sourceDrive, soundSensitivity);
+
+            bool brieflyReconnected = Random.value < Mathf.Lerp(0.2f, 0.45f, effectiveDrive);
+            if (brieflyReconnected)
+            {
+                flickerMultiplier = 1f;
+            }
+            else
+            {
+                float sourceDrivenDrop = Mathf.Lerp(0.3f, 1f, sourceDrive);
+                float maximumDrop = Mathf.Lerp(0.7f, sourceDrivenDrop, soundSensitivity);
+                float intensityAmount = flickerIntensity / 100f;
+                float actualDrop = maximumDrop * Random.Range(0.35f, 1f) * intensityAmount;
+                flickerMultiplier = 1f - actualDrop;
+            }
+
+            nextFlickerStepTime = now + Random.Range(0.015f, 0.06f);
+        }
+
+        return Mathf.Max(0f, baseStrength * flickerMultiplier);
+    }
+
+    protected float GetFlickerPeakDrive(float normalizedResponse)
+    {
+        float sensitivity = flickerSoundSensitivity / 100f;
+        float lowerPeakThreshold = Mathf.Lerp(0.995f, 0.08f, sensitivity);
+        float fullResponseThreshold = Mathf.Lerp(1f, 0.85f, sensitivity);
+        return Mathf.SmoothStep(
+            0f,
+            1f,
+            Mathf.InverseLerp(lowerPeakThreshold, fullResponseThreshold, normalizedResponse));
     }
 
     protected void ApplyStrength(float strength)
