@@ -39,6 +39,13 @@ public abstract class BeatLightListenerBase : MonoBehaviour
     [InspectorName("Range Frequency Reference")]
     [FormerlySerializedAs("frequencyRange")]
     [SerializeField] protected AudioVisualizeManager.FrequencyRange rangeFrequencyReference = AudioVisualizeManager.FrequencyRange.Low;
+    [Header("Response Envelope")]
+    [Tooltip("How many seconds the regular light response takes to rise toward louder audio. 0 reacts immediately. Does not affect flicker or strobe.")]
+    [InspectorName("Attack (Seconds)")]
+    [SerializeField, Range(0f, 2f)] protected float attackSeconds;
+    [Tooltip("How many seconds the regular light response takes to fall after the audio gets quieter. 0 reacts immediately. Does not affect flicker or strobe.")]
+    [InspectorName("Decay (Seconds)")]
+    [SerializeField, Range(0f, 5f)] protected float decaySeconds;
     [Header("Flicker")]
     [Tooltip("Enables occasional irregular connection dropouts on this light.")]
     [SerializeField] protected bool enableFlickering;
@@ -49,6 +56,9 @@ public abstract class BeatLightListenerBase : MonoBehaviour
     [Tooltip("Controls how deeply a triggered flicker drops the light. 0 keeps full brightness; 100 allows complete connection dropouts.")]
     [InspectorName("Flicker Intensity (%)")]
     [SerializeField, Range(0f, 100f)] protected float flickerIntensity = 100f;
+    [Tooltip("Blends the clean light response with the full flicker result. 0 is completely dry; 100 applies the full flicker effect.")]
+    [InspectorName("Flicker Saturation (%)")]
+    [SerializeField, Range(0f, 100f)] protected float flickerSaturation = 100f;
     [Header("Strobe")]
     [Tooltip("Enables the regular timed strobe layer. This is independent from the irregular flicker layer.")]
     [SerializeField] protected bool enableStrobe;
@@ -58,6 +68,9 @@ public abstract class BeatLightListenerBase : MonoBehaviour
     [Tooltip("Low, Mid, or High makes the selected analyzer range control pulse strength. None ignores audio and runs a full-strength timed strobe.")]
     [InspectorName("Strobe Frequency Reference")]
     [SerializeField] protected StrobeFrequencyReference strobeFrequencyReference = StrobeFrequencyReference.Low;
+    [Tooltip("Blends the clean light response with the full strobe result. 0 is completely dry; 100 applies the full strobe effect.")]
+    [InspectorName("Strobe Saturation (%)")]
+    [SerializeField, Range(0f, 100f)] protected float strobeSaturation = 100f;
     [SerializeField, HideInInspector] protected bool strobeToggleInitialized;
     [Tooltip("0 follows the audio immediately. 1 produces the slowest, smoothest response.")]
     [SerializeField, Range(0f, 1f)] protected float smoothness = 0.35f;
@@ -75,6 +88,7 @@ public abstract class BeatLightListenerBase : MonoBehaviour
     protected float desiredIntensity;
     protected float responseIntensity;
     protected float smoothVelocity;
+    protected float envelopedResponse;
     protected float nextSampleTime;
     protected float latestNormalizedResponse;
     protected float flickerBurstEndTime;
@@ -110,6 +124,7 @@ public abstract class BeatLightListenerBase : MonoBehaviour
         currentIntensity = restingIntensity;
         desiredIntensity = restingIntensity;
         responseIntensity = restingIntensity;
+        envelopedResponse = 0f;
         targetLight.intensity = currentIntensity;
         lastFlickerEvaluationTime = Time.time;
     }
@@ -184,6 +199,9 @@ public abstract class BeatLightListenerBase : MonoBehaviour
         latestNormalizedResponse = Mathf.Clamp01(detectedVolume * 64f);
         TryStartFlickerBurst(latestNormalizedResponse);
 
+        float normalizedResponse = Mathf.Clamp01(detectedVolume * volumeMultiplier);
+        normalizedResponse = UpdateResponseEnvelope(normalizedResponse);
+
         if (lagIntervalSeconds > 0f)
         {
             if (Time.time < nextSampleTime)
@@ -200,7 +218,6 @@ public abstract class BeatLightListenerBase : MonoBehaviour
             ? Mathf.Clamp(restingIntensity, lowerLimit, upperLimit)
             : lowerLimit;
 
-        float normalizedResponse = Mathf.Clamp01(detectedVolume * volumeMultiplier);
         float targetIntensity = invertResponse
             ? Mathf.Lerp(upperLimit, restingIntensity, normalizedResponse)
             : Mathf.Lerp(restingIntensity, upperLimit, normalizedResponse);
@@ -228,6 +245,7 @@ public abstract class BeatLightListenerBase : MonoBehaviour
         desiredIntensity = restingIntensity;
         responseIntensity = restingIntensity;
         smoothVelocity = 0f;
+        envelopedResponse = 0f;
         nextSampleTime = 0f;
         latestNormalizedResponse = 0f;
         flickerBurstEndTime = 0f;
@@ -256,7 +274,23 @@ public abstract class BeatLightListenerBase : MonoBehaviour
         }
 
         maximumIntensity = Mathf.Max(maximumIntensity, minimumIntensity);
+        attackSeconds = Mathf.Max(0f, attackSeconds);
+        decaySeconds = Mathf.Max(0f, decaySeconds);
         BindToLocalLight();
+    }
+
+    protected float UpdateResponseEnvelope(float input)
+    {
+        float followSeconds = input > envelopedResponse ? attackSeconds : decaySeconds;
+        if (followSeconds <= 0f)
+        {
+            envelopedResponse = input;
+            return envelopedResponse;
+        }
+
+        float blend = 1f - Mathf.Exp(-Time.deltaTime / followSeconds);
+        envelopedResponse = Mathf.Lerp(envelopedResponse, input, blend);
+        return envelopedResponse;
     }
 
     protected void BindToLocalLight()
@@ -308,7 +342,9 @@ public abstract class BeatLightListenerBase : MonoBehaviour
 
         if (cyclePosition >= 0.5f)
         {
-            return Mathf.Lerp(audioIntensity, 0f, strobePulseStrength);
+            float fullyStrobedIntensity = Mathf.Lerp(audioIntensity, 0f, strobePulseStrength);
+            float wet = Mathf.Clamp01(strobeSaturation / 100f);
+            return Mathf.Lerp(audioIntensity, fullyStrobedIntensity, wet);
         }
 
         return audioIntensity;
@@ -383,7 +419,9 @@ public abstract class BeatLightListenerBase : MonoBehaviour
             nextFlickerStepTime = now + Random.Range(0.015f, 0.06f);
         }
 
-        return Mathf.Max(0f, baseIntensity * flickerMultiplier);
+        float flickeredIntensity = Mathf.Max(0f, baseIntensity * flickerMultiplier);
+        float wet = Mathf.Clamp01(flickerSaturation / 100f);
+        return Mathf.Lerp(baseIntensity, flickeredIntensity, wet);
     }
 
     protected float GetFlickerPeakDrive(float normalizedResponse)

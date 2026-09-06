@@ -17,8 +17,16 @@ using Object = UnityEngine.Object;
 [InitializeOnLoad]
 internal static class AudioReactivePlayModeSettingsSaver
 {
-    private const string PendingSnapshotKey = "AudioReactive.PlayModeSettings.Pending.v1";
-    private static string finalSaveScenePath;
+    private const string PendingSnapshotKey = "AudioReactive.PlayModeSettings.Pending.v2";
+    private const string PendingRestoreDeadlineKey = "AudioReactive.PlayModeSettings.RestoreDeadline.v1";
+    private const double RestoreGracePeriodSeconds = 15d;
+    private static readonly HashSet<string> FinalSaveScenePaths = new HashSet<string>();
+
+    [Serializable]
+    private sealed class PendingSnapshotBatch
+    {
+        public List<PendingSnapshot> snapshots = new List<PendingSnapshot>();
+    }
 
     [Serializable]
     private sealed class PendingSnapshot
@@ -52,6 +60,15 @@ internal static class AudioReactivePlayModeSettingsSaver
         public int componentIndex;
     }
 
+    private sealed class StagedSnapshot
+    {
+        public PendingSnapshot snapshot;
+        public Component targetComponent;
+        public SerializedObject serializedTarget;
+        public Scene scene;
+        public int appliedCount;
+    }
+
     static AudioReactivePlayModeSettingsSaver()
     {
         EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
@@ -61,9 +78,9 @@ internal static class AudioReactivePlayModeSettingsSaver
     }
 
     public static bool CaptureAndExit(
-        CilboxProxy proxy,
-        Type originalType,
-        IList<FieldInfo> settingsFields,
+        IList<CilboxProxy> proxies,
+        IList<Type> originalTypes,
+        IList<IList<FieldInfo>> settingsFieldsByProxy,
         out string error)
     {
         error = string.Empty;
@@ -73,26 +90,91 @@ internal static class AudioReactivePlayModeSettingsSaver
             return false;
         }
 
+        if (proxies == null || originalTypes == null || settingsFieldsByProxy == null
+            || proxies.Count == 0
+            || proxies.Count != originalTypes.Count
+            || proxies.Count != settingsFieldsByProxy.Count)
+        {
+            error = "The batch save request is incomplete.";
+            return false;
+        }
+
+        PendingSnapshotBatch batch = new PendingSnapshotBatch();
+        HashSet<int> capturedProxyIds = new HashSet<int>();
+        for (int i = 0; i < proxies.Count; i++)
+        {
+            CilboxProxy proxy = proxies[i];
+            if (proxy == null || !capturedProxyIds.Add(proxy.GetInstanceID()))
+            {
+                continue;
+            }
+
+            if (!TryCaptureSnapshot(
+                    proxy,
+                    originalTypes[i],
+                    settingsFieldsByProxy[i],
+                    out PendingSnapshot snapshot,
+                    out error))
+            {
+                return false;
+            }
+
+            batch.snapshots.Add(snapshot);
+        }
+
+        if (batch.snapshots.Count == 0)
+        {
+            error = "No audio-reactive modules were selected for saving.";
+            return false;
+        }
+
+        SessionState.SetString(PendingSnapshotKey, JsonUtility.ToJson(batch));
+        SessionState.SetString(
+            PendingRestoreDeadlineKey,
+            DateTime.UtcNow.AddSeconds(RestoreGracePeriodSeconds).Ticks.ToString(CultureInfo.InvariantCulture));
+        EditorApplication.isPlaying = false;
+        return true;
+    }
+
+    private static bool TryCaptureSnapshot(
+        CilboxProxy proxy,
+        Type originalType,
+        IList<FieldInfo> settingsFields,
+        out PendingSnapshot snapshot,
+        out string error)
+    {
+        snapshot = null;
+        error = string.Empty;
+        string moduleName = proxy == null
+            ? "Unknown module"
+            : $"{proxy.className} on '{proxy.gameObject.name}'";
+
         if (proxy == null || proxy.cls == null || proxy.fields == null)
         {
-            error = "The CILBox proxy has not finished loading.";
+            error = $"{moduleName} has not finished loading its CILBox fields.";
+            return false;
+        }
+
+        if (originalType == null || settingsFields == null || settingsFields.Count == 0)
+        {
+            error = $"{moduleName} does not have a matching authoring component or editable field list.";
             return false;
         }
 
         if (!IsProxyCompatible(proxy, settingsFields))
         {
-            error = "This is an uninitialized duplicate CILBox proxy. Select the populated proxy for this listener and try again.";
+            error = $"{moduleName} is not fully initialized with every current editable field. Wait for it to finish loading, or re-enter Play Mode, then try again.";
             return false;
         }
 
         Scene scene = proxy.gameObject.scene;
         if (!scene.IsValid() || string.IsNullOrEmpty(scene.path))
         {
-            error = "The proxy is not part of a saved scene, so its authoring component cannot be found safely.";
+            error = $"{moduleName} is not part of a saved scene, so its authoring component cannot be found safely.";
             return false;
         }
 
-        PendingSnapshot snapshot = new PendingSnapshot
+        snapshot = new PendingSnapshot
         {
             scenePath = scene.path,
             hierarchyIndexPath = BuildHierarchyIndexPath(proxy.transform),
@@ -106,7 +188,8 @@ internal static class AudioReactivePlayModeSettingsSaver
             int proxyFieldIndex = FindProxyFieldIndex(proxy, field.Name);
             if (proxyFieldIndex < 0 || proxyFieldIndex >= proxy.fields.Length)
             {
-                continue;
+                error = $"{moduleName} is missing the editable field '{field.Name}', so no settings were saved.";
+                return false;
             }
 
             object runtimeValue;
@@ -116,24 +199,26 @@ internal static class AudioReactivePlayModeSettingsSaver
             }
             catch
             {
-                continue;
+                error = $"{moduleName} could not read '{field.Name}', so no settings were saved.";
+                return false;
             }
 
             FieldSnapshot captured = CaptureField(field, runtimeValue);
-            if (captured != null)
+            if (captured == null)
             {
-                snapshot.fields.Add(captured);
+                error = $"{moduleName} uses an unsupported value type for '{field.Name}', so no settings were saved.";
+                return false;
             }
+
+            snapshot.fields.Add(captured);
         }
 
         if (snapshot.fields.Count == 0)
         {
-            error = "No editable proxy settings could be captured.";
+            error = $"No editable settings could be captured from {moduleName}.";
             return false;
         }
 
-        SessionState.SetString(PendingSnapshotKey, JsonUtility.ToJson(snapshot));
-        EditorApplication.isPlaying = false;
         return true;
     }
 
@@ -246,13 +331,17 @@ internal static class AudioReactivePlayModeSettingsSaver
 
     private static void ApplyPendingSnapshotWhenReady()
     {
-        if (!EditorApplication.isPlayingOrWillChangePlaymode && !string.IsNullOrEmpty(finalSaveScenePath))
+        if (!EditorApplication.isPlayingOrWillChangePlaymode && FinalSaveScenePaths.Count > 0)
         {
-            Scene finalSaveScene = SceneManager.GetSceneByPath(finalSaveScenePath);
-            finalSaveScenePath = string.Empty;
-            if (finalSaveScene.IsValid() && finalSaveScene.isLoaded && finalSaveScene.isDirty)
+            List<string> paths = new List<string>(FinalSaveScenePaths);
+            FinalSaveScenePaths.Clear();
+            for (int i = 0; i < paths.Count; i++)
             {
-                EditorSceneManager.SaveScene(finalSaveScene);
+                Scene finalSaveScene = SceneManager.GetSceneByPath(paths[i]);
+                if (finalSaveScene.IsValid() && finalSaveScene.isLoaded && finalSaveScene.isDirty)
+                {
+                    EditorSceneManager.SaveScene(finalSaveScene);
+                }
             }
         }
 
@@ -262,10 +351,10 @@ internal static class AudioReactivePlayModeSettingsSaver
             return;
         }
 
-        ApplyPendingSnapshot();
+        ApplyPendingSnapshotBatch();
     }
 
-    private static void ApplyPendingSnapshot()
+    private static void ApplyPendingSnapshotBatch()
     {
         if (EditorApplication.isPlayingOrWillChangePlaymode)
         {
@@ -278,70 +367,179 @@ internal static class AudioReactivePlayModeSettingsSaver
             return;
         }
 
-        PendingSnapshot snapshot = JsonUtility.FromJson<PendingSnapshot>(json);
-        if (snapshot == null)
+        PendingSnapshotBatch batch = JsonUtility.FromJson<PendingSnapshotBatch>(json);
+        if (batch == null || batch.snapshots == null || batch.snapshots.Count == 0)
         {
-            SessionState.EraseString(PendingSnapshotKey);
-            Debug.LogError("Save Settings could not read its temporary Play Mode snapshot.");
+            ClearPendingSnapshot();
+            Debug.LogError("Save Settings could not read its temporary Play Mode snapshot batch.");
             return;
         }
 
-        Scene scene = SceneManager.GetSceneByPath(snapshot.scenePath);
-        if (!scene.IsValid() || !scene.isLoaded)
+        List<StagedSnapshot> staged = new List<StagedSnapshot>(batch.snapshots.Count);
+        for (int snapshotIndex = 0; snapshotIndex < batch.snapshots.Count; snapshotIndex++)
         {
-            Debug.LogError($"Save Settings could not find the restored scene '{snapshot.scenePath}'.");
-            return;
-        }
-
-        GameObject targetObject = ResolveHierarchyObject(scene, snapshot.hierarchyIndexPath);
-        Type componentType = Type.GetType(snapshot.componentTypeName);
-        if (targetObject == null || componentType == null)
-        {
-            Debug.LogError("Save Settings could not find the restored object or component type.");
-            return;
-        }
-
-        Component[] components = targetObject.GetComponents(componentType);
-        if (snapshot.componentIndex < 0 || snapshot.componentIndex >= components.Length)
-        {
-            Debug.LogError(
-                $"Save Settings could not find component #{snapshot.componentIndex + 1} of type {componentType.Name} on '{targetObject.name}'.");
-            return;
-        }
-
-        Component targetComponent = components[snapshot.componentIndex];
-        SessionState.EraseString(PendingSnapshotKey);
-        Undo.RecordObject(targetComponent, "Apply CILBox Play Mode Settings");
-        SerializedObject serializedTarget = new SerializedObject(targetComponent);
-        int appliedCount = 0;
-
-        for (int i = 0; i < snapshot.fields.Count; i++)
-        {
-            FieldSnapshot field = snapshot.fields[i];
-            SerializedProperty property = serializedTarget.FindProperty(field.name);
-            if (property != null && ApplyField(property, field))
+            PendingSnapshot snapshot = batch.snapshots[snapshotIndex];
+            Scene scene = SceneManager.GetSceneByPath(snapshot.scenePath);
+            if (!scene.IsValid() || !scene.isLoaded)
             {
-                appliedCount++;
+                DiscardStagedChanges(staged);
+                if (CanRetryPendingRestore())
+                {
+                    return;
+                }
+
+                FailPendingBatch(
+                    "Save Settings timed out waiting for Unity to restore the scene after Play Mode. No Play Mode settings were applied.");
+                return;
             }
+
+            GameObject targetObject = ResolveHierarchyObject(scene, snapshot.hierarchyIndexPath);
+            Type componentType = Type.GetType(snapshot.componentTypeName);
+            if (componentType == null)
+            {
+                DiscardStagedChanges(staged);
+                FailPendingBatch(
+                    "Save Settings could not resolve one of the captured component types. No Play Mode settings were applied.");
+                return;
+            }
+
+            if (targetObject == null)
+            {
+                DiscardStagedChanges(staged);
+                if (CanRetryPendingRestore())
+                {
+                    return;
+                }
+
+                FailPendingBatch(
+                    "Save Settings timed out waiting for Unity to restore one of the captured objects. No Play Mode settings were applied.");
+                return;
+            }
+
+            Component[] components = targetObject.GetComponents(componentType);
+            if (snapshot.componentIndex < 0 || snapshot.componentIndex >= components.Length)
+            {
+                DiscardStagedChanges(staged);
+                if (CanRetryPendingRestore())
+                {
+                    return;
+                }
+
+                FailPendingBatch(
+                    $"Save Settings timed out waiting for component #{snapshot.componentIndex + 1} of type {componentType.Name} on '{targetObject.name}'. No Play Mode settings were applied.");
+                return;
+            }
+
+            Component targetComponent = components[snapshot.componentIndex];
+            SerializedObject serializedTarget = new SerializedObject(targetComponent);
+            serializedTarget.Update();
+            StagedSnapshot stagedSnapshot = new StagedSnapshot
+            {
+                snapshot = snapshot,
+                targetComponent = targetComponent,
+                serializedTarget = serializedTarget,
+                scene = scene
+            };
+
+            for (int fieldIndex = 0; fieldIndex < snapshot.fields.Count; fieldIndex++)
+            {
+                FieldSnapshot field = snapshot.fields[fieldIndex];
+                SerializedProperty property = serializedTarget.FindProperty(field.name);
+                if (property == null || !ApplyField(property, field))
+                {
+                    serializedTarget.Update();
+                    DiscardStagedChanges(staged);
+                    FailPendingBatch(
+                        $"Save Settings could not restore '{field.name}' on {componentType.Name} at '{targetObject.name}'. No Play Mode settings were applied.");
+                    return;
+                }
+
+                stagedSnapshot.appliedCount++;
+            }
+
+            staged.Add(stagedSnapshot);
         }
 
-        serializedTarget.ApplyModifiedProperties();
-        EditorUtility.SetDirty(targetComponent);
-        EditorSceneManager.MarkSceneDirty(scene);
-        Selection.activeObject = targetComponent;
-        EditorGUIUtility.PingObject(targetComponent);
-        SceneView.RepaintAll();
-        bool saved = EditorSceneManager.SaveScene(scene);
-        finalSaveScenePath = scene.path;
+        Object[] undoTargets = new Object[staged.Count];
+        for (int i = 0; i < staged.Count; i++)
+        {
+            undoTargets[i] = staged[i].targetComponent;
+        }
 
-        string message = saved
-            ? $"Saved {appliedCount} Play Mode settings to {componentType.Name} on '{targetObject.name}'."
-            : $"Applied {appliedCount} settings to {componentType.Name}, but Unity could not save the scene.";
-        Debug.Log(message, targetComponent);
+        Undo.IncrementCurrentGroup();
+        int undoGroup = Undo.GetCurrentGroup();
+        Undo.SetCurrentGroupName("Apply CILBox Play Mode Settings");
+        Undo.RecordObjects(undoTargets, "Apply CILBox Play Mode Settings");
+
+        int totalAppliedFields = 0;
+        HashSet<string> scenePaths = new HashSet<string>();
+        for (int i = 0; i < staged.Count; i++)
+        {
+            StagedSnapshot item = staged[i];
+            item.serializedTarget.ApplyModifiedProperties();
+            EditorUtility.SetDirty(item.targetComponent);
+            EditorSceneManager.MarkSceneDirty(item.scene);
+            scenePaths.Add(item.scene.path);
+            totalAppliedFields += item.appliedCount;
+        }
+
+        Undo.CollapseUndoOperations(undoGroup);
+        ClearPendingSnapshot();
+        Selection.activeObject = staged[0].targetComponent;
+        EditorGUIUtility.PingObject(staged[0].targetComponent);
+        SceneView.RepaintAll();
+
+        bool allSaved = true;
+        foreach (string scenePath in scenePaths)
+        {
+            Scene scene = SceneManager.GetSceneByPath(scenePath);
+            allSaved &= scene.IsValid() && scene.isLoaded && EditorSceneManager.SaveScene(scene);
+            FinalSaveScenePaths.Add(scenePath);
+        }
+
+        string message = allSaved
+            ? $"Saved {totalAppliedFields} Play Mode settings across {staged.Count} audio-reactive module{(staged.Count == 1 ? string.Empty : "s")}."
+            : $"Applied {totalAppliedFields} settings across {staged.Count} modules, but Unity could not save every scene.";
+        Debug.Log(message, staged[0].targetComponent);
         if (SceneView.lastActiveSceneView != null)
         {
             SceneView.lastActiveSceneView.ShowNotification(new GUIContent(message), 3f);
         }
+    }
+
+    private static void DiscardStagedChanges(List<StagedSnapshot> staged)
+    {
+        for (int i = 0; i < staged.Count; i++)
+        {
+            staged[i].serializedTarget.Update();
+        }
+    }
+
+    private static void FailPendingBatch(string message)
+    {
+        ClearPendingSnapshot();
+        Debug.LogError(message);
+    }
+
+    private static bool CanRetryPendingRestore()
+    {
+        string deadlineText = SessionState.GetString(PendingRestoreDeadlineKey, string.Empty);
+        if (!long.TryParse(
+                deadlineText,
+                NumberStyles.Integer,
+                CultureInfo.InvariantCulture,
+                out long deadlineTicks))
+        {
+            return false;
+        }
+
+        return DateTime.UtcNow.Ticks < deadlineTicks;
+    }
+
+    private static void ClearPendingSnapshot()
+    {
+        SessionState.EraseString(PendingSnapshotKey);
+        SessionState.EraseString(PendingRestoreDeadlineKey);
     }
 
     private static bool ApplyField(SerializedProperty property, FieldSnapshot field)
@@ -519,7 +717,7 @@ internal static class AudioReactivePlayModeSettingsSaver
             checkedFields++;
         }
 
-        return checkedFields > 0;
+        return checkedFields > 0 && checkedFields == settingsFields.Count;
     }
 
     private static int FindComponentIndex(Component component)

@@ -13,6 +13,34 @@ using Object = UnityEngine.Object;
 [CustomEditor(typeof(CilboxProxy))]
 public sealed class AudioVisualizeCilboxProxyEditor : Editor
 {
+    private static readonly HashSet<int> IncludedInNextSave = new HashSet<int>();
+
+    private int selectedPoiyomiEmissionTab;
+    private GameObject cloneValuesFromLightObject;
+    private string cloneValuesMessage;
+    private readonly AudioReactiveLightSettingsCopy.Panel lightSettingsCopy = new AudioReactiveLightSettingsCopy.Panel();
+
+    private enum CloneValueKind
+    {
+        Bool,
+        Float,
+        Int
+    }
+
+    private readonly struct CloneFieldMapping
+    {
+        public readonly string SourceName;
+        public readonly string DestinationName;
+        public readonly CloneValueKind Kind;
+
+        public CloneFieldMapping(string sourceName, string destinationName, CloneValueKind kind)
+        {
+            SourceName = sourceName;
+            DestinationName = destinationName;
+            Kind = kind;
+        }
+    }
+
     private static readonly string[] StrobeLabels =
     {
         "1/16 second",
@@ -52,6 +80,12 @@ public sealed class AudioVisualizeCilboxProxyEditor : Editor
         "Output_IsPlaying"
     };
 
+    static AudioVisualizeCilboxProxyEditor()
+    {
+        EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
+        EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
+    }
+
     public override void OnInspectorGUI()
     {
         CilboxProxy proxy = (CilboxProxy)target;
@@ -78,6 +112,7 @@ public sealed class AudioVisualizeCilboxProxyEditor : Editor
                 "The CILBox proxy has not finished loading its fields yet.",
                 MessageType.Warning);
             DrawRawProxyFoldout(proxy);
+            DrawPlayModeActions(proxy, originalType);
             return;
         }
 
@@ -93,47 +128,341 @@ public sealed class AudioVisualizeCilboxProxyEditor : Editor
                 "This proxy is one independent listener instance. Its reaction settings belong only to this object.",
                 MessageType.None);
             DrawListener(proxy, originalType);
+            if (proxy.className == nameof(BeatEmissionMeterListener))
+            {
+                EditorGUILayout.Space(6f);
+                EditorGUILayout.LabelField("Live Meter", EditorStyles.boldLabel);
+                DrawNamedField(proxy, originalType, "inputLevel", "Input Level", true);
+                DrawNamedField(proxy, originalType, "meterLevel", "Meter Level", true);
+                DrawNamedField(proxy, originalType, "litBars", "Lit Bar Levels", true);
+            }
         }
 
         if (EditorGUI.EndChangeCheck())
         {
+            if (proxy.className.StartsWith("BeatPoiyomiEmissionListener", StringComparison.Ordinal))
+            {
+                SetBool(proxy, "initialized", false);
+                SetInt(proxy, "lastProcessedRevision", -1);
+            }
             EditorUtility.SetDirty(proxy);
         }
 
         DrawRawProxyFoldout(proxy);
-        if (EditorApplication.isPlaying)
+        DrawPlayModeActions(proxy, originalType);
+    }
+
+    private void DrawPlayModeActions(CilboxProxy proxy, Type originalType)
+    {
+        if (!EditorApplication.isPlaying)
         {
-            DrawSaveSettingsButton(proxy, originalType);
-            Repaint();
+            return;
         }
+
+        if (proxy.className.StartsWith("BeatPoiyomiEmissionListener", StringComparison.Ordinal))
+        {
+            DrawCloneValuesFromLightBox(proxy);
+        }
+
+        if (AudioReactiveLightSettingsCopy.IsLightProxy(proxy))
+        {
+            lightSettingsCopy.Draw(new Object[] { proxy }, true);
+        }
+
+        DrawSaveSettingsButton(proxy, originalType);
+        Repaint();
+    }
+
+    private void DrawCloneValuesFromLightBox(CilboxProxy destinationProxy)
+    {
+        EditorGUILayout.Space(8f);
+        EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+        EditorGUILayout.LabelField("Clone Values From Light", EditorStyles.boldLabel);
+        EditorGUILayout.HelpBox(
+            "Drop a GameObject containing a live Light Listener proxy, then clone its response settings into the currently selected emission layer. Targets and manager references are not copied.",
+            MessageType.None);
+
+        GameObject nextSource = (GameObject)EditorGUILayout.ObjectField(
+            new GUIContent("Light Listener Object"),
+            cloneValuesFromLightObject,
+            typeof(GameObject),
+            true);
+        if (nextSource != cloneValuesFromLightObject)
+        {
+            cloneValuesFromLightObject = nextSource;
+            cloneValuesMessage = string.Empty;
+        }
+
+        CilboxProxy sourceProxy = FindLightListenerProxy(cloneValuesFromLightObject);
+        bool ready = sourceProxy != null
+            && sourceProxy.cls != null
+            && sourceProxy.fields != null
+            && destinationProxy.cls != null
+            && destinationProxy.fields != null;
+
+        if (cloneValuesFromLightObject != null && sourceProxy == null)
+        {
+            EditorGUILayout.HelpBox(
+                "That GameObject does not contain a Light Listener CILBox proxy.",
+                MessageType.Warning);
+        }
+        else if (sourceProxy != null && !ready)
+        {
+            EditorGUILayout.HelpBox(
+                "The selected Light Listener proxy is still loading its fields.",
+                MessageType.Info);
+        }
+
+        using (new EditorGUI.DisabledScope(!ready))
+        {
+            if (GUILayout.Button("Clone", GUILayout.Height(26f)))
+            {
+                bool controlBoth = GetInt(destinationProxy, "emissionLayer", 0)
+                    == (int)BeatPoiyomiEmissionListener.EmissionLayer.ControlBoth;
+                bool cloneToSecondary = controlBoth && selectedPoiyomiEmissionTab == 1;
+                if (TryCloneLightValues(
+                        destinationProxy,
+                        sourceProxy,
+                        cloneToSecondary,
+                        out string error))
+                {
+                    bool targetsEmissionOne = cloneToSecondary
+                        || (!controlBoth
+                            && GetInt(destinationProxy, "emissionLayer", 0)
+                            == (int)BeatPoiyomiEmissionListener.EmissionLayer.Emission1);
+                    string layerName = targetsEmissionOne ? "EM 1" : "EM 0";
+                    cloneValuesMessage = $"Cloned the Light Listener settings into {layerName}.";
+                    EditorUtility.SetDirty(destinationProxy);
+                }
+                else
+                {
+                    cloneValuesMessage = error;
+                }
+            }
+        }
+
+        if (!string.IsNullOrEmpty(cloneValuesMessage))
+        {
+            EditorGUILayout.HelpBox(
+                cloneValuesMessage,
+                cloneValuesMessage.StartsWith("Cloned", StringComparison.Ordinal)
+                    ? MessageType.Info
+                    : MessageType.Error);
+        }
+
+        EditorGUILayout.EndVertical();
+    }
+
+    private static CilboxProxy FindLightListenerProxy(GameObject sourceObject)
+    {
+        if (sourceObject == null)
+        {
+            return null;
+        }
+
+        CilboxProxy[] proxies = sourceObject.GetComponents<CilboxProxy>();
+        for (int i = 0; i < proxies.Length; i++)
+        {
+            CilboxProxy candidate = proxies[i];
+            EnsureClassMetadata(candidate);
+            if (!string.IsNullOrEmpty(candidate.className)
+                && candidate.className.StartsWith("BeatLightListener", StringComparison.Ordinal))
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool TryCloneLightValues(
+        CilboxProxy destination,
+        CilboxProxy source,
+        bool secondary,
+        out string error)
+    {
+        error = string.Empty;
+        if (destination == null || source == null)
+        {
+            error = "Choose a GameObject containing a Light Listener proxy first.";
+            return false;
+        }
+
+        if (destination.fields == null || source.fields == null
+            || destination.cls == null || source.cls == null)
+        {
+            error = "One of the CILBox proxies has not finished loading its fields.";
+            return false;
+        }
+
+        string prefix = secondary ? "secondary" : string.Empty;
+        CloneFieldMapping[] mappings =
+        {
+            new CloneFieldMapping("minimumIntensity", PrefixField(prefix, "MinimumStrength", "minimumStrength"), CloneValueKind.Float),
+            new CloneFieldMapping("maximumIntensity", PrefixField(prefix, "MaximumStrength", "maximumStrength"), CloneValueKind.Float),
+            new CloneFieldMapping("useStartingIntensityAsMinimum", PrefixField(prefix, "UseMaterialStrengthAsMinimum", "useMaterialStrengthAsMinimum"), CloneValueKind.Bool),
+            new CloneFieldMapping("volumeMultiplier", PrefixField(prefix, "VolumeMultiplier", "volumeMultiplier"), CloneValueKind.Float),
+            new CloneFieldMapping("rangeFrequencyReference", PrefixField(prefix, "FrequencyRange", "frequencyRange"), CloneValueKind.Int),
+            new CloneFieldMapping("rangeSaturation", PrefixField(prefix, "RangeSaturation", "rangeSaturation"), CloneValueKind.Float),
+            new CloneFieldMapping("attackSeconds", PrefixField(prefix, "AttackSeconds", "attackSeconds"), CloneValueKind.Float),
+            new CloneFieldMapping("decaySeconds", PrefixField(prefix, "DecaySeconds", "decaySeconds"), CloneValueKind.Float),
+            new CloneFieldMapping("enableFlickering", PrefixField(prefix, "EnableFlickering", "enableFlickering"), CloneValueKind.Bool),
+            new CloneFieldMapping("flickerSoundSensitivity", PrefixField(prefix, "FlickerSoundSensitivity", "flickerSoundSensitivity"), CloneValueKind.Float),
+            new CloneFieldMapping("flickerIntensity", PrefixField(prefix, "FlickerIntensity", "flickerIntensity"), CloneValueKind.Float),
+            new CloneFieldMapping("flickerSaturation", PrefixField(prefix, "FlickerSaturation", "flickerSaturation"), CloneValueKind.Float),
+            new CloneFieldMapping("enableStrobe", PrefixField(prefix, "EnableStrobe", "enableStrobe"), CloneValueKind.Bool),
+            new CloneFieldMapping("strobeRate", PrefixField(prefix, "StrobeRate", "strobeRate"), CloneValueKind.Int),
+            new CloneFieldMapping("strobeFrequencyReference", PrefixField(prefix, "StrobeFrequencyReference", "strobeFrequencyReference"), CloneValueKind.Int),
+            new CloneFieldMapping("strobeSaturation", PrefixField(prefix, "StrobeSaturation", "strobeSaturation"), CloneValueKind.Float),
+            new CloneFieldMapping("smoothness", PrefixField(prefix, "Smoothness", "smoothness"), CloneValueKind.Float),
+            new CloneFieldMapping("lagIntervalSeconds", PrefixField(prefix, "LagIntervalSeconds", "lagIntervalSeconds"), CloneValueKind.Float),
+            new CloneFieldMapping("offsetSeconds", PrefixField(prefix, "OffsetSeconds", "offsetSeconds"), CloneValueKind.Float),
+            new CloneFieldMapping("invertResponse", PrefixField(prefix, "InvertResponse", "invertResponse"), CloneValueKind.Bool)
+        };
+
+        for (int i = 0; i < mappings.Length; i++)
+        {
+            CloneFieldMapping mapping = mappings[i];
+            if (!TryCopyProxyField(source, mapping.SourceName, destination, mapping.DestinationName, mapping.Kind))
+            {
+                error = $"Could not clone {ObjectNames.NicifyVariableName(mapping.SourceName)} because one proxy is missing that field.";
+                return false;
+            }
+        }
+
+        SetBool(destination, "initialized", false);
+        SetInt(destination, "lastProcessedRevision", -1);
+        return true;
+    }
+
+    private static string PrefixField(string prefix, string secondarySuffix, string primaryName)
+    {
+        return string.IsNullOrEmpty(prefix) ? primaryName : prefix + secondarySuffix;
+    }
+
+    private static bool TryCopyProxyField(
+        CilboxProxy source,
+        string sourceName,
+        CilboxProxy destination,
+        string destinationName,
+        CloneValueKind kind)
+    {
+        int sourceIndex = FindFieldIndex(source, sourceName);
+        int destinationIndex = FindFieldIndex(destination, destinationName);
+        if (sourceIndex < 0 || sourceIndex >= source.fields.Length
+            || destinationIndex < 0 || destinationIndex >= destination.fields.Length)
+        {
+            return false;
+        }
+
+        StackElement destinationElement = destination.fields[destinationIndex];
+        switch (kind)
+        {
+            case CloneValueKind.Bool:
+                destinationElement.LoadBool(ReadBool(source.fields[sourceIndex]));
+                break;
+            case CloneValueKind.Float:
+                destinationElement.LoadFloat(ReadFloat(source.fields[sourceIndex]));
+                break;
+            case CloneValueKind.Int:
+                destinationElement.LoadInt(ReadInt(source.fields[sourceIndex]));
+                break;
+        }
+
+        destination.fields[destinationIndex] = destinationElement;
+        return true;
     }
 
     private static void DrawSaveSettingsButton(CilboxProxy proxy, Type originalType)
     {
         EditorGUILayout.Space(8f);
-        EditorGUILayout.BeginVertical(EditorStyles.helpBox);
-        EditorGUILayout.LabelField("Keep This Test Setup", EditorStyles.boldLabel);
-        EditorGUILayout.HelpBox(
-            "Copies the editable settings from this live proxy, exits Play Mode, applies them to the matching authoring component, saves the scene, and selects that component. Runtime counters are ignored.",
-            MessageType.None);
+        int proxyId = proxy.GetInstanceID();
+        bool currentlyIncluded = IncludedInNextSave.Contains(proxyId);
+        bool includeNext = EditorGUILayout.ToggleLeft(
+            new GUIContent(
+                "Include When Saving Another Module",
+                "When checked, this module is included if Save Settings is pressed on a different audio-reactive module. The module whose button is pressed is always included."),
+            currentlyIncluded);
+        if (includeNext != currentlyIncluded)
+        {
+            if (includeNext)
+            {
+                IncludedInNextSave.Add(proxyId);
+            }
+            else
+            {
+                IncludedInNextSave.Remove(proxyId);
+            }
+        }
 
-        using (new EditorGUI.DisabledScope(originalType == null || proxy.cls == null || proxy.fields == null))
+        List<CilboxProxy> additionalProxies = GetIncludedSaveProxies(proxy);
+        if (additionalProxies.Count > 0)
+        {
+            EditorGUILayout.LabelField(
+                $"This module plus {additionalProxies.Count} checked module{(additionalProxies.Count == 1 ? string.Empty : "s")} will be saved.",
+                EditorStyles.miniLabel);
+        }
+
+        bool currentReady = originalType != null && proxy.cls != null && proxy.fields != null;
+        using (new EditorGUI.DisabledScope(!currentReady))
         {
             if (GUILayout.Button("Save Settings & Exit Play Mode", GUILayout.Height(30f)))
             {
-                List<FieldInfo> settingsFields = GetSettingsFieldsForSave(proxy, originalType);
+                List<CilboxProxy> proxies = new List<CilboxProxy> { proxy };
+                proxies.AddRange(additionalProxies);
+                List<Type> originalTypes = new List<Type>(proxies.Count);
+                List<IList<FieldInfo>> settingsFieldsByProxy = new List<IList<FieldInfo>>(proxies.Count);
+                for (int i = 0; i < proxies.Count; i++)
+                {
+                    CilboxProxy saveProxy = proxies[i];
+                    Type saveType = FindOriginalType(saveProxy.className);
+                    originalTypes.Add(saveType);
+                    settingsFieldsByProxy.Add(GetSettingsFieldsForSave(saveProxy, saveType));
+                }
+
                 if (!AudioReactivePlayModeSettingsSaver.CaptureAndExit(
-                        proxy,
-                        originalType,
-                        settingsFields,
+                        proxies,
+                        originalTypes,
+                        settingsFieldsByProxy,
                         out string error))
                 {
                     EditorUtility.DisplayDialog("Could Not Save Play Mode Settings", error, "OK");
                 }
             }
         }
+    }
 
-        EditorGUILayout.EndVertical();
+    private static List<CilboxProxy> GetIncludedSaveProxies(CilboxProxy primary)
+    {
+        CilboxProxy[] allProxies = Object.FindObjectsByType<CilboxProxy>(
+            FindObjectsInactive.Include,
+            FindObjectsSortMode.None);
+        HashSet<int> liveIds = new HashSet<int>();
+        List<CilboxProxy> result = new List<CilboxProxy>();
+        for (int i = 0; i < allProxies.Length; i++)
+        {
+            CilboxProxy candidate = allProxies[i];
+            int instanceId = candidate.GetInstanceID();
+            liveIds.Add(instanceId);
+            if (candidate != primary
+                && IncludedInNextSave.Contains(instanceId)
+                && IsAudioVisualizerClass(candidate.className))
+            {
+                result.Add(candidate);
+            }
+        }
+
+        IncludedInNextSave.RemoveWhere(id => !liveIds.Contains(id));
+        result.Sort((left, right) => left.GetInstanceID().CompareTo(right.GetInstanceID()));
+        return result;
+    }
+
+    private static void OnPlayModeStateChanged(PlayModeStateChange state)
+    {
+        if (state == PlayModeStateChange.EnteredEditMode)
+        {
+            IncludedInNextSave.Clear();
+        }
     }
 
     private static List<FieldInfo> GetSettingsFieldsForSave(CilboxProxy proxy, Type originalType)
@@ -221,7 +550,7 @@ public sealed class AudioVisualizeCilboxProxyEditor : Editor
         }
     }
 
-    private static void DrawListener(CilboxProxy proxy, Type originalType)
+    private void DrawListener(CilboxProxy proxy, Type originalType)
     {
         EditorGUILayout.Space(4f);
         EditorGUILayout.LabelField("Audio Supplier", EditorStyles.boldLabel);
@@ -248,6 +577,15 @@ public sealed class AudioVisualizeCilboxProxyEditor : Editor
             }
         }
 
+        bool isPoiyomiEmissionListener = proxy.className.StartsWith(
+            "BeatPoiyomiEmissionListener",
+            StringComparison.Ordinal);
+        if (isPoiyomiEmissionListener)
+        {
+            DrawPoiyomiEmissionListener(proxy, originalType);
+            return;
+        }
+
         EditorGUILayout.Space(6f);
         List<FieldInfo> fields = GetSerializableFields(originalType);
         for (int i = 0; i < fields.Count; i++)
@@ -258,13 +596,13 @@ public sealed class AudioVisualizeCilboxProxyEditor : Editor
                 continue;
             }
 
-            if ((field.Name == "flickerSoundSensitivity" || field.Name == "flickerIntensity")
+            if ((field.Name == "flickerSoundSensitivity" || field.Name == "flickerIntensity" || field.Name == "flickerSaturation")
                 && !GetBool(proxy, "enableFlickering", false))
             {
                 continue;
             }
 
-            if ((field.Name == "strobeRate" || field.Name == "strobeFrequencyReference")
+            if ((field.Name == "strobeRate" || field.Name == "strobeFrequencyReference" || field.Name == "strobeSaturation")
                 && !GetBool(proxy, "enableStrobe", false))
             {
                 continue;
@@ -285,6 +623,121 @@ public sealed class AudioVisualizeCilboxProxyEditor : Editor
 
             DrawField(proxy, field, field.Name == "targetLight", null);
         }
+    }
+
+    private void DrawPoiyomiEmissionListener(CilboxProxy proxy, Type originalType)
+    {
+        EditorGUILayout.Space(6f);
+        EditorGUILayout.LabelField("Poiyomi Target", EditorStyles.boldLabel);
+        DrawNamedField(proxy, originalType, "targetRenderer", "Target Renderer");
+        DrawNamedField(proxy, originalType, "materialSlot", "Material Slot");
+        DrawNamedField(proxy, originalType, "emissionLayer", "Emission Layer");
+
+        bool controlBoth = GetInt(proxy, "emissionLayer", 0)
+            == (int)BeatPoiyomiEmissionListener.EmissionLayer.ControlBoth;
+        bool secondary = false;
+        string title;
+        if (controlBoth)
+        {
+            EditorGUILayout.Space(6f);
+            selectedPoiyomiEmissionTab = GUILayout.Toolbar(
+                Mathf.Clamp(selectedPoiyomiEmissionTab, 0, 1),
+                new[] { "EM 0", "EM 1" });
+            secondary = selectedPoiyomiEmissionTab == 1;
+            title = secondary ? "EM 1" : "EM 0";
+        }
+        else
+        {
+            title = GetInt(proxy, "emissionLayer", 0)
+                == (int)BeatPoiyomiEmissionListener.EmissionLayer.Emission1
+                    ? "EM 1"
+                    : "EM 0";
+        }
+
+        DrawPoiyomiEmissionLayerSettings(proxy, originalType, secondary, title);
+    }
+
+    private static void DrawPoiyomiEmissionLayerSettings(
+        CilboxProxy proxy,
+        Type originalType,
+        bool secondary,
+        string title)
+    {
+        string minimumStrength = secondary ? "secondaryMinimumStrength" : "minimumStrength";
+        string maximumStrength = secondary ? "secondaryMaximumStrength" : "maximumStrength";
+        string useMaterialStrength = secondary
+            ? "secondaryUseMaterialStrengthAsMinimum"
+            : "useMaterialStrengthAsMinimum";
+        string volumeMultiplier = secondary ? "secondaryVolumeMultiplier" : "volumeMultiplier";
+        string frequencyRange = secondary ? "secondaryFrequencyRange" : "frequencyRange";
+        string rangeSaturation = secondary ? "secondaryRangeSaturation" : "rangeSaturation";
+        string attackSeconds = secondary ? "secondaryAttackSeconds" : "attackSeconds";
+        string decaySeconds = secondary ? "secondaryDecaySeconds" : "decaySeconds";
+        string enableFlickering = secondary ? "secondaryEnableFlickering" : "enableFlickering";
+        string flickerSensitivity = secondary
+            ? "secondaryFlickerSoundSensitivity"
+            : "flickerSoundSensitivity";
+        string flickerIntensity = secondary ? "secondaryFlickerIntensity" : "flickerIntensity";
+        string flickerSaturation = secondary ? "secondaryFlickerSaturation" : "flickerSaturation";
+        string enableStrobe = secondary ? "secondaryEnableStrobe" : "enableStrobe";
+        string strobeRate = secondary ? "secondaryStrobeRate" : "strobeRate";
+        string strobeFrequency = secondary
+            ? "secondaryStrobeFrequencyReference"
+            : "strobeFrequencyReference";
+        string strobeSaturation = secondary ? "secondaryStrobeSaturation" : "strobeSaturation";
+        string smoothness = secondary ? "secondarySmoothness" : "smoothness";
+        string lagInterval = secondary ? "secondaryLagIntervalSeconds" : "lagIntervalSeconds";
+        string offsetSeconds = secondary ? "secondaryOffsetSeconds" : "offsetSeconds";
+        string invertResponse = secondary ? "secondaryInvertResponse" : "invertResponse";
+
+        EditorGUILayout.Space(4f);
+        EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+        EditorGUILayout.LabelField($"{title} Settings", EditorStyles.boldLabel);
+
+        EditorGUILayout.Space(2f);
+        EditorGUILayout.LabelField("Emission Strength", EditorStyles.boldLabel);
+        DrawNamedField(proxy, originalType, minimumStrength, "Minimum Strength");
+        DrawNamedField(proxy, originalType, maximumStrength, "Maximum Strength");
+        DrawNamedField(proxy, originalType, useMaterialStrength, "Use Material Strength As Minimum");
+
+        EditorGUILayout.Space(4f);
+        EditorGUILayout.LabelField("Audio Response", EditorStyles.boldLabel);
+        DrawNamedField(proxy, originalType, volumeMultiplier, "Volume Multiplier");
+        DrawNamedField(proxy, originalType, frequencyRange, "Frequency Range");
+        DrawNamedField(proxy, originalType, rangeSaturation, "Range Saturation (%)");
+        DrawNamedField(proxy, originalType, attackSeconds, "Attack (Seconds)");
+        DrawNamedField(proxy, originalType, decaySeconds, "Decay (Seconds)");
+
+        EditorGUILayout.Space(4f);
+        EditorGUILayout.LabelField("Flicker", EditorStyles.boldLabel);
+        DrawNamedField(proxy, originalType, enableFlickering, "Enable Flickering");
+        if (GetBool(proxy, enableFlickering, false))
+        {
+            EditorGUI.indentLevel++;
+            DrawNamedField(proxy, originalType, flickerSensitivity, "Flicker Peak Sensitivity (%)");
+            DrawNamedField(proxy, originalType, flickerIntensity, "Flicker Intensity (%)");
+            DrawNamedField(proxy, originalType, flickerSaturation, "Flicker Saturation (%)");
+            EditorGUI.indentLevel--;
+        }
+
+        EditorGUILayout.Space(4f);
+        EditorGUILayout.LabelField("Strobe", EditorStyles.boldLabel);
+        DrawNamedField(proxy, originalType, enableStrobe, "Enable Strobe");
+        if (GetBool(proxy, enableStrobe, false))
+        {
+            EditorGUI.indentLevel++;
+            DrawNamedField(proxy, originalType, strobeRate, "Strobe Rate");
+            DrawNamedField(proxy, originalType, strobeFrequency, "Strobe Frequency Reference");
+            DrawNamedField(proxy, originalType, strobeSaturation, "Strobe Saturation (%)");
+            EditorGUI.indentLevel--;
+        }
+
+        EditorGUILayout.Space(4f);
+        DrawNamedField(proxy, originalType, smoothness, "Smoothness");
+        DrawNamedField(proxy, originalType, lagInterval, "Lag / Step Interval (Seconds)");
+        DrawNamedField(proxy, originalType, offsetSeconds, "Offset Seconds");
+        DrawNamedField(proxy, originalType, invertResponse, "Invert Response");
+        EditorGUILayout.EndVertical();
     }
 
     private static void DrawNamedField(
@@ -363,7 +816,7 @@ public sealed class AudioVisualizeCilboxProxyEditor : Editor
             {
                 int current = ReadInt(element);
                 int next;
-                if (field.Name == "strobeRate")
+                if (field.Name == "strobeRate" || field.Name == "secondaryStrobeRate")
                 {
                     int clamped = Mathf.Clamp(current, 1, StrobeLabels.Length);
                     GUIContent rateContent = new GUIContent(
@@ -427,6 +880,7 @@ public sealed class AudioVisualizeCilboxProxyEditor : Editor
         }
 
         return className == nameof(AudioVisualizeManager)
+            || className == nameof(BeatEmissionMeterListener)
             || className.StartsWith("BeatLightListener", StringComparison.Ordinal)
             || className.StartsWith("BeatScale", StringComparison.Ordinal)
             || className.StartsWith("BeatPoiyomiEmissionListener", StringComparison.Ordinal)
@@ -552,6 +1006,40 @@ public sealed class AudioVisualizeCilboxProxyEditor : Editor
             : fallback;
     }
 
+    private static int GetInt(CilboxProxy proxy, string fieldName, int fallback)
+    {
+        int index = FindFieldIndex(proxy, fieldName);
+        return index >= 0 && index < proxy.fields.Length
+            ? ReadInt(proxy.fields[index])
+            : fallback;
+    }
+
+    private static void SetBool(CilboxProxy proxy, string fieldName, bool value)
+    {
+        int index = FindFieldIndex(proxy, fieldName);
+        if (index < 0 || index >= proxy.fields.Length)
+        {
+            return;
+        }
+
+        StackElement element = proxy.fields[index];
+        element.LoadBool(value);
+        proxy.fields[index] = element;
+    }
+
+    private static void SetInt(CilboxProxy proxy, string fieldName, int value)
+    {
+        int index = FindFieldIndex(proxy, fieldName);
+        if (index < 0 || index >= proxy.fields.Length)
+        {
+            return;
+        }
+
+        StackElement element = proxy.fields[index];
+        element.LoadInt(value);
+        proxy.fields[index] = element;
+    }
+
     private static Object GetObject(CilboxProxy proxy, string fieldName)
     {
         if (proxy == null || proxy.fields == null)
@@ -628,6 +1116,7 @@ public sealed class AudioVisualizeCilboxProxyEditor : Editor
 
     private static string GetFriendlyClassName(string className)
     {
+        if (className == nameof(BeatEmissionMeterListener)) return "Poiyomi Emission 1 Volume Meter";
         if (string.IsNullOrEmpty(className))
         {
             return "CILBox Proxy";

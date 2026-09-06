@@ -100,6 +100,7 @@ public static class AudioVisualizeCilboxReferenceBinder
         return behaviour is BeatLightListenerBase
             || behaviour is BeatScaleListenerBass
             || behaviour is BeatPoiyomiEmissionListener
+            || behaviour is BeatEmissionMeterListener
             || behaviour is BeatListenerA
             || behaviour is BeatListenerB
             || behaviour is BeatListenerC;
